@@ -16,6 +16,7 @@ include(cmake/deps.cmake)
 
 add_executable(agent
     src/cli.cpp
+    src/tools.cpp
     src/utils.cpp
 )
 target_link_libraries(agent PRIVATE

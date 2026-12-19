@@ -1,12 +1,19 @@
+import atexit
 import json
 import os
+import queue
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from threading import Lock
-from typing import Any, Type, TypeVar, overload
+from typing import Any, Callable, Type, TypeVar, overload
 
 import requests
 
@@ -17,6 +24,11 @@ LOG_DIR = Path(os.getenv("AGENT_LOG_DIR", ".agent-logs")) / datetime.now().strft
 )
 _REQUEST_COUNTER = 0
 _REQUEST_COUNTER_LOCK = Lock()
+_INBOX: queue.Queue[str | EOFError] = queue.Queue()
+_STDIN_STARTED = False
+_STDIN_LOCK = Lock()
+_BACKGROUND_PIDS: set[int] = set()
+_BACKGROUND_LOCK = Lock()
 
 
 def _windows_bash_path(git_path: str) -> str:
@@ -94,27 +106,185 @@ def _log_json(data: Any, filename: str) -> None:
         )
 
 
+def _popen_bash(
+    command: str, cwd: str, stdout: Any
+) -> subprocess.Popen[bytes]:
+    if sys.platform == "win32":
+        return subprocess.Popen(
+            [_bash_path(), "-c", command],
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+    return subprocess.Popen(
+        [_bash_path(), "-c", command],
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=stdout,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+
+
 def bash_command(
     command: str, cwd: str, timeout: int | None = None
 ) -> tuple[bytes, int]:
     """Run a bash command and return combined output and exit code.
 
     Stdout and stderr are merged to match the workshop C++ implementation.
+    On timeout, the entire child process tree is killed.
 
     Raises:
         RuntimeError: If bash cannot be located.
         subprocess.TimeoutExpired: If the command exceeds ``timeout`` seconds.
         OSError: If process creation fails.
     """
-    result = subprocess.run(
-        [_bash_path(), "-c", command],
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=False,
-        timeout=timeout,
+    proc = _popen_bash(command, cwd, stdout=subprocess.PIPE)
+    try:
+        stdout, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        _kill_process_tree(proc.pid)
+        partial, _ = proc.communicate()
+        raise subprocess.TimeoutExpired(
+            error.cmd, error.timeout, output=partial
+        ) from None
+    return stdout, proc.returncode
+
+
+def _read_stdin() -> None:
+    while True:
+        try:
+            _INBOX.put(input())
+        except EOFError as error:
+            _INBOX.put(error)
+            return
+
+
+def push_notification(message: str) -> None:
+    """Enqueue a harness notification to be returned by ``next_input``."""
+    _INBOX.put(message)
+
+
+def next_input(prompt: str = "") -> str:
+    """Wait for a typed stdin line or a pushed notification, whichever arrives first."""
+    global _STDIN_STARTED
+    with _STDIN_LOCK:
+        if not _STDIN_STARTED:
+            threading.Thread(target=_read_stdin, daemon=True).start()
+            _STDIN_STARTED = True
+
+    if prompt and _INBOX.empty():
+        print(prompt, end="", flush=True)
+    while True:
+        try:
+            message = _INBOX.get(timeout=0.2)  # keeps Ctrl+C responsive on Windows
+        except queue.Empty:
+            continue
+        if isinstance(message, EOFError):
+            raise message
+        return message
+
+
+@dataclass(frozen=True)
+class BackgroundProcess:
+    pid: int
+    log_path: str
+    stop_command: str
+
+
+@dataclass(frozen=True)
+class BackgroundResult:
+    pid: int
+    command: str
+    log_path: str
+    returncode: int | None
+    timed_out: bool
+    elapsed_seconds: float
+    tail: bytes
+
+
+def _kill_process_tree(pid: int) -> None:
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True
+        )
+    else:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+@atexit.register
+def _kill_background_jobs() -> None:
+    with _BACKGROUND_LOCK:
+        pids = list(_BACKGROUND_PIDS)
+    for pid in pids:
+        _kill_process_tree(pid)
+
+
+def _watch_background(
+    proc: subprocess.Popen[bytes],
+    command: str,
+    log_path: str,
+    timeout: int | None,
+    on_exit: Callable[[BackgroundResult], None],
+) -> None:
+    started = time.monotonic()
+    timed_out = False
+    try:
+        proc.wait(timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_process_tree(proc.pid)
+        proc.wait()
+    with _BACKGROUND_LOCK:
+        _BACKGROUND_PIDS.discard(proc.pid)
+    with open(log_path, "rb") as log_file:
+        log_file.seek(max(0, os.path.getsize(log_path) - 2000))
+        tail = log_file.read()
+    on_exit(
+        BackgroundResult(
+            pid=proc.pid,
+            command=command,
+            log_path=log_path,
+            returncode=None if timed_out else proc.returncode,
+            timed_out=timed_out,
+            elapsed_seconds=time.monotonic() - started,
+            tail=tail,
+        )
     )
-    return result.stdout, result.returncode
+
+
+def bash_background(
+    command: str,
+    cwd: str,
+    on_exit: Callable[[BackgroundResult], None],
+    timeout: int | None = None,
+) -> BackgroundProcess:
+    """Start a bash command in the background and invoke ``on_exit`` when it ends."""
+    with tempfile.NamedTemporaryFile(
+        prefix="bg-", suffix=".log", delete=False
+    ) as log_file:
+        proc = _popen_bash(command, cwd, stdout=log_file)
+    if sys.platform == "win32":
+        stop_command = f"taskkill //F //T //PID {proc.pid}"
+    else:
+        stop_command = f"kill -TERM -{proc.pid}"
+    log_path = log_file.name.replace("\\", "/")
+    with _BACKGROUND_LOCK:
+        _BACKGROUND_PIDS.add(proc.pid)
+    threading.Thread(
+        target=_watch_background,
+        args=(proc, command, log_path, timeout, on_exit),
+        daemon=True,
+    ).start()
+    return BackgroundProcess(
+        pid=proc.pid, log_path=log_path, stop_command=stop_command
+    )
+
 
 
 T = TypeVar("T")

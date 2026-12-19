@@ -1,9 +1,17 @@
 #include "utils.hpp"
 
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
+#include <iostream>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include <fmt/chrono.h>
@@ -11,6 +19,14 @@
 #include <httplib.h>
 #include <reproc/drain.h>
 #include <reproc/reproc.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <csignal>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -177,6 +193,182 @@ void log_json(const nlohmann::json &j, const std::string &filename) {
   std::ofstream(LOG_DIR / filename) << j.dump(2);
 }
 
+struct Inbox {
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::deque<std::optional<std::string>> queue;
+  bool stdin_started = false;
+};
+
+// Intentionally leaked so a detached stdin reader thread cannot touch a
+// destroyed mutex/condition_variable during process teardown.
+Inbox &inbox() {
+  static auto *instance = new Inbox();
+  return *instance;
+}
+
+std::atomic<uint64_t> BG_COUNTER{0};
+constexpr size_t MAX_BG_PIDS = 64;
+std::array<std::atomic<int>, MAX_BG_PIDS> BG_PID_SLOTS{};
+
+void kill_process_tree(int pid) {
+#ifdef _WIN32
+  auto pid_str = std::to_string(pid);
+  const char *argv[] = {
+    "taskkill", "/F", "/T", "/PID", pid_str.c_str(), nullptr
+  };
+  reproc_options options{};
+  options.redirect.in.type = REPROC_REDIRECT_DISCARD;
+  options.redirect.out.type = REPROC_REDIRECT_DISCARD;
+  options.redirect.err.type = REPROC_REDIRECT_DISCARD;
+  reproc_t *killer = reproc_new();
+  if (!killer)
+    return;
+  if (reproc_start(killer, argv, options) >= 0) {
+    reproc_wait(killer, REPROC_INFINITE);
+  }
+  reproc_destroy(killer);
+#else
+  kill(-pid, SIGKILL);
+#endif
+}
+
+void kill_all_background_jobs() {
+  for (auto &slot : BG_PID_SLOTS) {
+    int pid = slot.exchange(0, std::memory_order_acq_rel);
+    if (pid > 0) {
+      kill_process_tree(pid);
+    }
+  }
+}
+
+#ifdef _WIN32
+HANDLE background_job_object() {
+  static HANDLE job = []() -> HANDLE {
+    HANDLE handle = CreateJobObjectW(nullptr, nullptr);
+    if (!handle)
+      return nullptr;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(
+          handle, JobObjectExtendedLimitInformation, &info, sizeof(info)
+        )) {
+      CloseHandle(handle);
+      return nullptr;
+    }
+    return handle;
+  }();
+  return job;
+}
+
+void assign_to_background_job(int pid) {
+  HANDLE job = background_job_object();
+  if (!job)
+    return;
+  HANDLE proc = OpenProcess(
+    PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, static_cast<DWORD>(pid)
+  );
+  if (!proc)
+    return;
+  AssignProcessToJobObject(job, proc);
+  CloseHandle(proc);
+}
+#else
+void handle_termination_signal(int sig) {
+  // Async-signal-safe: lock-free atomic reads and kill() only.
+  for (auto &slot : BG_PID_SLOTS) {
+    int pid = slot.exchange(0, std::memory_order_acq_rel);
+    if (pid > 0) {
+      kill(-pid, SIGKILL);
+    }
+  }
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+#endif
+
+void register_background_pid(int pid) {
+  static std::once_flag cleanup_flag;
+  std::call_once(cleanup_flag, [] {
+    std::atexit(kill_all_background_jobs);
+#ifndef _WIN32
+    struct sigaction sa{};
+    sa.sa_handler = handle_termination_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+#endif
+  });
+#ifdef _WIN32
+  assign_to_background_job(pid);
+#endif
+  for (auto &slot : BG_PID_SLOTS) {
+    int expected = 0;
+    if (slot.compare_exchange_strong(
+          expected, pid, std::memory_order_acq_rel
+        )) {
+      return;
+    }
+  }
+}
+
+void unregister_background_pid(int pid) {
+  for (auto &slot : BG_PID_SLOTS) {
+    int expected = pid;
+    if (slot.compare_exchange_strong(
+          expected, 0, std::memory_order_acq_rel
+        )) {
+      return;
+    }
+  }
+}
+
+int start_bash_process(
+  reproc_t *process,
+  const std::string &bash,
+  const std::string &command,
+  reproc_options options
+) {
+#ifdef _WIN32
+  const char *argv[] = {bash.c_str(), "-c", command.c_str(), nullptr};
+  return reproc_start(process, argv, options);
+#else
+  // Put the child in its own session/process group so timeout/cleanup can kill
+  // the whole process tree via kill(-pid, SIGKILL).
+  options.fork = true;
+  int r = reproc_start(process, nullptr, options);
+  if (r == 0) {
+    setsid();
+    const char *argv[] = {bash.c_str(), "-c", command.c_str(), nullptr};
+    execv(bash.c_str(), const_cast<char *const *>(argv));
+    _exit(127);
+  }
+  return r;
+#endif
+}
+
+std::string read_tail(const std::string &path, std::streamoff max_bytes = 2000) {
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  if (!file.is_open())
+    return {};
+  auto size = file.tellg();
+  if (size <= 0)
+    return {};
+  auto start = size > max_bytes ? size - max_bytes : std::streamoff{0};
+  file.seekg(start);
+  std::string buffer(static_cast<size_t>(size - start), '\0');
+  file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+  buffer.resize(static_cast<size_t>(file.gcount()));
+  return buffer;
+}
+
+fs::path make_background_log_path() {
+  auto count = ++BG_COUNTER;
+  auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  return fs::temp_directory_path() /
+         fmt::format("bg-{}-{}.log", stamp, count);
+}
+
 } // namespace
 
 namespace utils {
@@ -240,11 +432,10 @@ std::pair<std::string, int> bash_command(
 ) {
   auto bash = bash_path().string();
   auto cwd_string = cwd.string();
-  const char *argv[] = {bash.c_str(), "-c", command.c_str(), nullptr};
 
   reproc_options options{};
   options.working_directory = cwd_string.c_str();
-  options.redirect.in.type = REPROC_REDIRECT_PARENT;
+  options.redirect.in.type = REPROC_REDIRECT_DISCARD;
   options.redirect.out.type = REPROC_REDIRECT_PIPE;
   options.redirect.err.type = REPROC_REDIRECT_STDOUT;
   if (timeout >= 0) {
@@ -264,18 +455,19 @@ std::pair<std::string, int> bash_command(
     reproc_free(output);
   };
 
-  int r = reproc_start(process, argv, options);
+  int r = start_bash_process(process, bash, command, options);
   if (r < 0) {
     cleanup();
     throw reproc_error(fmt::format("Failed to start '{}'", bash), r);
   }
 
+  int pid = reproc_pid(process);
   auto sink = reproc_sink_string(&output);
   r = reproc_drain(process, sink, REPROC_SINK_NULL);
   if (r < 0) {
+    kill_process_tree(pid);
+    reproc_wait(process, REPROC_INFINITE);
     if (r == REPROC_ETIMEDOUT) {
-      reproc_kill(process);
-      reproc_wait(process, REPROC_INFINITE);
       auto partial_output = std::string(output ? output : "");
       cleanup();
       throw std::runtime_error(
@@ -288,8 +480,6 @@ std::pair<std::string, int> bash_command(
       );
     }
 
-    reproc_kill(process);
-    reproc_wait(process, REPROC_INFINITE);
     cleanup();
     throw reproc_error(
       fmt::format("Failed to read output for '{}'", command), r
@@ -307,6 +497,130 @@ std::pair<std::string, int> bash_command(
   std::string result = output ? output : "";
   cleanup();
   return {result, exit_status};
+}
+
+void push_notification(std::string message) {
+  auto &box = inbox();
+  {
+    std::lock_guard<std::mutex> lock(box.mutex);
+    box.queue.emplace_back(std::move(message));
+  }
+  box.cv.notify_one();
+}
+
+std::optional<std::string> next_input(const std::string &prompt) {
+  auto &box = inbox();
+  std::unique_lock<std::mutex> lock(box.mutex);
+  if (!box.stdin_started) {
+    box.stdin_started = true;
+    std::thread([&box] {
+      std::string line;
+      while (std::getline(std::cin, line)) {
+        if (!line.empty() && line.back() == '\r') {
+          line.pop_back();
+        }
+        {
+          std::lock_guard<std::mutex> inner(box.mutex);
+          box.queue.emplace_back(std::move(line));
+        }
+        box.cv.notify_one();
+      }
+      {
+        std::lock_guard<std::mutex> inner(box.mutex);
+        box.queue.emplace_back(std::nullopt);
+      }
+      box.cv.notify_one();
+    }).detach();
+  }
+
+  if (!prompt.empty() && box.queue.empty()) {
+    fmt::print("{}", prompt);
+    std::fflush(stdout);
+  }
+  box.cv.wait(lock, [&box] { return !box.queue.empty(); });
+  auto item = std::move(box.queue.front());
+  box.queue.pop_front();
+  return item;
+}
+
+BackgroundProcess bash_background(
+  const std::string &command,
+  fs::path cwd,
+  std::function<void(const BackgroundResult &)> on_exit,
+  int timeout
+) {
+  auto bash = bash_path().string();
+  auto cwd_string = cwd.string();
+  auto log_fs_path = make_background_log_path();
+  auto log_native = log_fs_path.string();
+  auto log_path = log_fs_path.generic_string();
+
+  reproc_t *process = reproc_new();
+  if (!process) {
+    throw std::runtime_error("Failed to allocate process");
+  }
+
+  reproc_options options{};
+  options.working_directory = cwd_string.c_str();
+  options.redirect.in.type = REPROC_REDIRECT_DISCARD;
+  options.redirect.path = log_native.c_str();
+  if (timeout >= 0) {
+    options.deadline = timeout * 1000;
+  }
+
+  int r = start_bash_process(process, bash, command, options);
+  if (r < 0) {
+    reproc_destroy(process);
+    throw reproc_error(fmt::format("Failed to start '{}'", bash), r);
+  }
+
+  int pid = reproc_pid(process);
+  register_background_pid(pid);
+
+#ifdef _WIN32
+  auto stop_command = fmt::format("taskkill //F //T //PID {}", pid);
+#else
+  auto stop_command = fmt::format("kill -TERM -{}", pid);
+#endif
+
+  std::thread([process,
+               pid,
+               command,
+               log_path,
+               timeout,
+               on_exit = std::move(on_exit)] {
+    auto started = std::chrono::steady_clock::now();
+    int wait_timeout = timeout >= 0 ? REPROC_DEADLINE : REPROC_INFINITE;
+    int status = reproc_wait(process, wait_timeout);
+    bool timed_out = status == REPROC_ETIMEDOUT;
+    if (timed_out) {
+      kill_process_tree(pid);
+      reproc_wait(process, REPROC_INFINITE);
+    }
+    reproc_destroy(process);
+    unregister_background_pid(pid);
+
+    auto elapsed = std::chrono::duration<double>(
+                     std::chrono::steady_clock::now() - started
+    )
+                     .count();
+    BackgroundResult result;
+    result.pid = pid;
+    result.command = command;
+    result.log_path = log_path;
+    if (!timed_out && status >= 0) {
+      result.returncode = status;
+    }
+    result.timed_out = timed_out;
+    result.elapsed_seconds = elapsed;
+    result.tail = read_tail(log_path);
+
+    if (on_exit) {
+      on_exit(result);
+    }
+  }).detach();
+
+  return BackgroundProcess{pid, log_path, stop_command};
 }
 
 nlohmann::json post_json(

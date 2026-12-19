@@ -19,6 +19,13 @@ import re
 import subprocess
 from dataclasses import dataclass
 
+from agent.utils import (
+    BackgroundResult,
+    bash_background,
+    bash_command,
+    push_notification,
+)
+
 
 WORKING_DIRECTORY = ""
 DEFAULT_MAX_LINES = 2000
@@ -396,14 +403,31 @@ def read(
         raise ToolError(f"Failed to read file {path}: {error}")
 
 
+def _notify_background_exit(result: BackgroundResult, timeout: Optional[int]) -> None:
+    if result.timed_out:
+        status = f"was killed at its {timeout}s timeout"
+    else:
+        status = f"exited with code {result.returncode}"
+    header = (
+        f"[Background process {result.pid} ({result.command}) {status} after "
+        f"{result.elapsed_seconds:.0f}s. Full output: {result.log_path}]"
+    )
+    print(f"\n🔔 {header}")
+    tail = decode_output(result.tail).strip()
+    push_notification(f"{header}\n\n{tail or '(no output)'}")
+
+
 @tool
 def bash(
     command: Annotated[str, "Bash command to execute"],
     timeout: Annotated[
         Optional[int], "Timeout in seconds (optional, no default timeout)"
     ] = None,
+    background: Annotated[
+        Optional[bool], "Return immediately and run in the background (optional)"
+    ] = None,
 ) -> str:
-    """Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds."""
+    """Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds. Set background=true for long-running commands (servers, slow builds): the call returns immediately with a process ID and an output file, and you receive a message when the process exits or times out, so do not poll for completion and do not append & yourself."""
     if not os.path.exists(WORKING_DIRECTORY):
         raise ToolError(
             f"Working directory does not exist: {WORKING_DIRECTORY}\n"
@@ -411,20 +435,27 @@ def bash(
         )
 
     try:
-        result = subprocess.run(
-            command,
-            shell=True,
-            cwd=WORKING_DIRECTORY,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=timeout,
-            check=False,
+        if background:
+            job = bash_background(
+                command,
+                WORKING_DIRECTORY,
+                on_exit=lambda result: _notify_background_exit(result, timeout),
+                timeout=timeout,
+            )
+            return (
+                f"Started background process {job.pid} ({command}).\n"
+                f"Output: {job.log_path}\n"
+                f"Stop it with: {job.stop_command}\n"
+                "You will receive a message when it exits or times out."
+            )
+        stdout, returncode = bash_command(
+            command, WORKING_DIRECTORY, timeout=timeout
         )
-        output = decode_output(result.stdout)
+        output = decode_output(stdout)
         output_text = format_bash_output(output)
-        if result.returncode != 0:
+        if returncode != 0:
             raise ToolError(
-                f"{output_text}\n\nCommand exited with code {result.returncode}"
+                f"{output_text}\n\nCommand exited with code {returncode}"
             )
         return output_text
     except ToolError:
@@ -676,6 +707,8 @@ def _pretty_print_tool_call(name: str, params: dict[str, Any]) -> None:
         timeout = params.get("timeout")
         if timeout is not None:
             pretty_tool += f" ({timeout}s timeout)"
+        if params.get("background"):
+            pretty_tool += " [background]"
         print("🦾", pretty_tool)
         return
 

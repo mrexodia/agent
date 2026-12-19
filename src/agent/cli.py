@@ -3,7 +3,7 @@ import sys
 import argparse
 from datetime import datetime
 
-from agent.utils import post_json
+from agent.utils import next_input, post_json
 from agent.constants import SYSTEM_PROMPT
 from agent import tools
 
@@ -47,20 +47,30 @@ Working directory: {tools.WORKING_DIRECTORY}
     )
     messages = [{"role": "system", "content": system_prompt}]
     while True:
-        query = input("😎 ")
+        query = next_input("😎 ")
+        turn_start = len(messages)
         messages.append({"role": "user", "content": query})
         while True:
-            response = post_json(
-                f"{openai_base_url}/chat/completions",
-                openai_api_key,
-                {
-                    "model": args.model,
-                    "messages": messages,
-                    "tools": tool_definitions,
-                    "cache_prompt": True,
-                },
-            )
-            message = response["choices"][0]["message"]
+            try:
+                response = post_json(
+                    f"{openai_base_url}/chat/completions",
+                    openai_api_key,
+                    {
+                        "model": args.model,
+                        "messages": messages,
+                        "tools": tool_definitions,
+                        "cache_prompt": True,
+                    },
+                )
+                choices = response.get("choices") or []
+                if not choices or "message" not in choices[0]:
+                    raise RuntimeError(f"Unexpected response without choices: {response}")
+                message = choices[0]["message"]
+            except Exception as error:
+                print(f"❌ {error}\n")
+                if len(messages) == turn_start + 1:
+                    messages.pop()
+                break
             messages.append(message)
 
             reasoning = message.get("reasoning", "").strip()
