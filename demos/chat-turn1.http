@@ -3,7 +3,7 @@ Content-Type: application/json
 Authorization: Bearer {{$dotenv OPENAI_API_KEY}}
 
 {
-  "model": "openai/gpt-oss-20b",
+  "model": "{{$dotenv OPENAI_MODEL}}",
   "messages": [
     { "role": "system", "content": "You answer in one word." },
     { "role": "user", "content": "Which country invented brie?" }

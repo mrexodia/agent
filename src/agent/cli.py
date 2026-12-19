@@ -9,7 +9,7 @@ from agent import tools
 
 
 def run() -> int:
-    default_model = "openai/gpt-oss-20b"
+    default_model = os.getenv("OPENAI_MODEL", "openai/gpt-oss-20b")
     parser = argparse.ArgumentParser(description="Agent CLI")
     parser.add_argument(
         "--model",

@@ -16,14 +16,13 @@ using json = nlohmann::json;
 #endif
 
 struct Arguments : ArgumentParser {
-  std::string model = "openai/gpt-oss-20b";
+  std::string model;
   std::filesystem::path cwd = std::filesystem::current_path();
 
-  Arguments(int argc, char **argv) : ArgumentParser("Agent CLI") {
+  Arguments(int argc, char **argv, const char *default_model)
+      : ArgumentParser("Agent CLI"), model(default_model) {
     addString(
-      "--model",
-      model,
-      "Model to use for the agent (default: openai/gpt-oss-20b)"
+      "--model", model, "Model to use for the agent (default: " + model + ")"
     );
     std::string cwd_str;
     addString(
@@ -37,9 +36,14 @@ struct Arguments : ArgumentParser {
 };
 
 static int run(int argc, char **argv) {
-  Arguments args(argc, argv);
-
   utils::load_dotenv(DOTENV);
+
+  const char *default_model = std::getenv("OPENAI_MODEL");
+  if (!default_model || !*default_model) {
+    default_model = "openai/gpt-oss-20b";
+  }
+
+  Arguments args(argc, argv, default_model);
 
   auto OPENAI_BASE_URL = std::getenv("OPENAI_BASE_URL");
   if (!OPENAI_BASE_URL || !*OPENAI_BASE_URL) {
